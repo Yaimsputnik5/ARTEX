@@ -482,8 +482,27 @@ func (s *mcpServer) serve(ctx context.Context, in io.Reader, out io.Writer) erro
 	return scanner.Err()
 }
 
+func readToken() string {
+	if tok := strings.TrimSpace(os.Getenv("ARTEX_TOKEN")); tok != "" {
+		return tok
+	}
+	path := strings.TrimSpace(os.Getenv("ARTEX_TOKEN_FILE"))
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
 func main() {
-	client, err := newAPIClient(os.Getenv("ARTEX_URL"), os.Getenv("ARTEX_TOKEN"))
+	baseURL := strings.TrimSpace(os.Getenv("ARTEX_URL"))
+	if baseURL == "" {
+		baseURL = "http://127.0.0.1:8787"
+	}
+	client, err := newAPIClient(baseURL, readToken())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, serverName+":", err)
 		os.Exit(1)
