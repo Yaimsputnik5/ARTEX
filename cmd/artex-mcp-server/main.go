@@ -12,11 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -159,6 +162,9 @@ type mcpTool struct {
 type mcpServer struct {
 	client *apiClient
 	tools  []mcpTool
+
+	mu    sync.Mutex
+	ready bool
 }
 
 func newMCPServer(client *apiClient) *mcpServer {
@@ -261,9 +267,161 @@ func validateNumericID(raw, label string) (string, error) {
 	return strconv.FormatInt(n, 10), nil
 }
 
+func (s *mcpServer) ensureRunning(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ready {
+		return nil
+	}
+	if err := s.pingHealth(ctx); err == nil {
+		s.ready = true
+		return nil
+	}
+	if !autoStartEnabled() {
+		return fmt.Errorf("ARTEX is not reachable at %s (set ARTEX_AUTO_START=1 or start ARTEX manually)", s.client.baseURL)
+	}
+	if err := startARTEX(ctx, s.client.baseURL); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(startupWaitTimeout())
+	var lastErr error
+	for time.Now().Before(deadline) {
+		if err := s.pingHealth(ctx); err == nil {
+			s.ready = true
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("ARTEX did not become ready at %s: %w", s.client.baseURL, lastErr)
+	}
+	return fmt.Errorf("ARTEX did not become ready at %s", s.client.baseURL)
+}
+
+func (s *mcpServer) pingHealth(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, err := s.client.do(ctx, http.MethodGet, "/api/health", nil)
+	return err
+}
+
+func autoStartEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("ARTEX_AUTO_START"))
+	if v == "" {
+		return true
+	}
+	switch strings.ToLower(v) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+func startupWaitTimeout() time.Duration {
+	v := strings.TrimSpace(os.Getenv("ARTEX_STARTUP_TIMEOUT"))
+	if v == "" {
+		return 150 * time.Second
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 150 * time.Second
+	}
+	return d
+}
+
+func isLocalBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func startARTEX(ctx context.Context, baseURL string) error {
+	if !isLocalBaseURL(baseURL) {
+		return fmt.Errorf("ARTEX is not reachable at %s and auto-start is only supported for local URLs; start it manually or set ARTEX_URL to a running instance", baseURL)
+	}
+	dir := strings.TrimSpace(os.Getenv("ARTEX_DIR"))
+	if dir == "" {
+		for _, candidate := range []string{"/home/deadptr/ARTEX", "/opt/artex", "/srv/artex"} {
+			if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+				dir = candidate
+				break
+			}
+		}
+	}
+	if dir == "" {
+		return fmt.Errorf("ARTEX is not reachable at %s and ARTEX_DIR is not set (set ARTEX_DIR to your ARTEX checkout)", baseURL)
+	}
+
+	if cmdline := strings.TrimSpace(os.Getenv("ARTEX_START_COMMAND")); cmdline != "" {
+		fmt.Fprintln(os.Stderr, "artex-mcp-server: starting ARTEX with ARTEX_START_COMMAND in", dir)
+		cmd := exec.CommandContext(ctx, "sh", "-lc", cmdline)
+		cmd.Dir = dir
+		cmd.Stdout = os.Stderr
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
+	}
+
+	composeFile := strings.TrimSpace(os.Getenv("ARTEX_COMPOSE_FILE"))
+	if composeFile == "" {
+		composeFile = "docker-compose.yml"
+	}
+	composePath := composeFile
+	if !strings.HasPrefix(composePath, "/") {
+		composePath = dir + string(os.PathSeparator) + composePath
+	}
+	if _, err := os.Stat(composePath); err == nil {
+		if _, err := exec.LookPath("docker"); err == nil {
+			fmt.Fprintln(os.Stderr, "artex-mcp-server: ARTEX not reachable; starting via docker compose in", dir)
+			cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composePath, "up", "-d")
+			cmd.Dir = dir
+		cmd.Stdout = os.Stderr
+			cmd.Stderr = os.Stderr
+			if err := cmd.Run(); err != nil {
+				return fmt.Errorf("failed to start ARTEX with docker compose: %w", err)
+			}
+			return nil
+		}
+	}
+
+	startScript := dir + string(os.PathSeparator) + "start.sh"
+	if st, err := os.Stat(startScript); err == nil && !st.IsDir() {
+		fmt.Fprintln(os.Stderr, "artex-mcp-server: ARTEX not reachable; starting via start.sh in", dir)
+		cmd := exec.CommandContext(ctx, "sh", startScript)
+		cmd.Dir = dir
+		cmd.Stdout = os.Stderr
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("failed to start ARTEX with start.sh: %w", err)
+		}
+		return nil
+	}
+
+	return fmt.Errorf("ARTEX is not reachable at %s and no start method found (checked docker compose and start.sh in %s)", baseURL, dir)
+}
+
 func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, error) {
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		rawArgs = json.RawMessage(`{}`)
+	}
+	if err := s.ensureRunning(ctx); err != nil {
+		return "", err
 	}
 	switch name {
 	case "artex_health":
